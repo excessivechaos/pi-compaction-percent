@@ -44,7 +44,15 @@ compacts first — one summary plus a ~50k write instead of a 200k+ one. Two thi
 
 - **`expired`** — the entry's TTL has passed (one hour under `PI_CACHE_RETENTION=long`). This is the
   case an unanswered question or a long blocking tool produces: the run is still open, nothing
-  refreshed the cache, and the turn that resolves it would pay for the entire prefix.
+  refreshed the cache, and the turn that resolves it would pay for the entire prefix. Freshness is
+  read from the last **completed request** or the last **successful `pi-cache-keepalive` warm**,
+  whichever is newer: a warm reads the same prefix on the same TTL and pushes the entry forward, so
+  counting only assistant messages would compact a session that somebody deliberately kept warm —
+  six warms at $0.047 ahead of a $0.35 post-compaction write. A warm only counts when it reports
+  `ok`, actually read the cache, and names the model the next request will use; a `compaction`,
+  `context_edit` or `branch_summary` retires every warm that precedes it, because those entries
+  replace the payload the warm had captured. `src=assistant|keepalive` in the log line says which
+  anchor decided.
 - **`drift`** — the system prompt changed under a warm cache. Context files are re-read at session
   start, so an edited `AGENTS.md` (or a pi upgrade changing the docs path) replaces the head of the
   prompt and invalidates every token after it. Measured: a 3.5k-char `AGENTS.md` edit on a 240k

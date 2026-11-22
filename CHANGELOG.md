@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.8.2
+
+- **A keepalive warm counts as cache activity.** `expired` was measured from the last assistant
+  message, so a session that `pi-cache-keepalive` had warmed every 51 minutes still read as cold once
+  that message was older than the TTL — and above `bustTokens` that compacted a warm session.
+  Measured on this workstation: six warms at $0.047 kept a 234,754-token prefix alive from 11:45 to
+  16:00 while a questionnaire waited; the answer arrived at 16:25, the last assistant message was
+  5 h 32 m old, `bust:expired` fired, and the compaction rewrote 42,165 tokens at 1 h rates for
+  $0.346 — throwing away the $0.282 of warms. The new `freshnessAnchor()` takes the newer of the last
+  completed request and the last successful keepalive warm. A warm counts only when it reports `ok`,
+  read the cache, and names the model the next request will use; a `compaction`, `context_edit` or
+  `branch_summary` retires every warm that precedes it, because those entries replace the payload the
+  warm had captured. The boundary and up-front log lines gained `src=assistant|keepalive`. Replayed
+  on the incident's session: at 16:25:54 the anchor is now `keepalive@16:00:57` (25 m, warm) instead
+  of `10:54:10` (332 m, cold).
+
+
 ## 2.8.1
 
 - **The wire prompt is read from `input` too.** Responses-style payloads (`openai-codex`,

@@ -509,6 +509,94 @@ export function lastResponse(entries: readonly SessionEntry[]): { key: string; i
 	return undefined;
 }
 
+/** Which entry proved the provider's cache entry for this session was still alive. */
+export type CacheAnchorSource = "assistant" | "keepalive" | "none";
+
+export interface CacheAnchor {
+	/** When the provider's cache entry was last refreshed, in ms since epoch. */
+	at?: number;
+	source: CacheAnchorSource;
+}
+
+/** Entry types that rewrite the payload a keepalive had captured. */
+const REWRITE_ENTRIES = new Set(["compaction", "context_edit", "branch_summary"]);
+
+/**
+ * A keepalive only proves warmth when it reports success, actually read the provider cache, and
+ * warmed the prefix of the model the next request will use. A warm of another model's payload, or
+ * one whose read missed, says nothing about this request.
+ */
+function keepaliveWarmed(
+	data: Record<string, unknown> | undefined,
+	model: string | undefined,
+	provider: string | undefined,
+): boolean {
+	if (data === undefined) return false;
+	if (data.result !== "ok") return false;
+	if (typeof data.cacheRead !== "number" || data.cacheRead <= 0) return false;
+	// Fail closed: a warm we cannot attribute to the model that will serve the next request proves
+	// nothing about it, so it must not suppress a compaction the expiry rule would have made.
+	if (model === undefined || data.model !== model) return false;
+	if (provider !== undefined && data.provider !== undefined && data.provider !== provider) return false;
+	return true;
+}
+
+/**
+ * When this session's provider cache entry was last refreshed.
+ *
+ * A completed request always counts: an assistant message means the provider answered, and the
+ * cache read on the way refreshes the entry's TTL. `pi-cache-keepalive` warms the same prefix while
+ * a session sits idle, and its warms are not assistant messages — they are `custom` entries
+ * carrying the response usage. Counting them is the difference between "the entry expired during a
+ * five-hour question, so the next request is a cold start" (compact first) and "it was refreshed 25
+ * minutes ago" (send the request). Only warms that succeeded, read the cache, and covered this model
+ * count; a rewrite boundary (`compaction`, `context_edit`, `branch_summary`) retires every warm that
+ * precedes it, because those entries change the payload the warm had captured.
+ *
+ * Entries are read in file order, which is the order they were appended in and therefore the order
+ * they happened in. The scan stops at the newest completed request: everything before it is older,
+ * so it cannot beat the request on the `>=` tie-break.
+ */
+export function freshnessAnchor(
+	entries: readonly SessionEntry[],
+	options: { model?: string; provider?: string } = {},
+): CacheAnchor {
+	let assistantAt: number | undefined;
+	let keepaliveAt: number | undefined;
+	let rewrittenAt: number | undefined;
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i] as unknown as {
+			type?: string;
+			timestamp?: string;
+			message?: { role?: string };
+			customType?: string;
+			data?: Record<string, unknown>;
+		};
+		if (typeof entry.timestamp !== "string") continue;
+		const at = Date.parse(entry.timestamp);
+		if (!Number.isFinite(at)) continue;
+		if (entry.type === "message" && entry.message?.role === "assistant") {
+			// The newest completed request wins ties, and nothing older can beat it: scanning
+			// backwards already passed every keepalive that could be newer. This also keeps the
+			// common case (no keepalives at all) a read of the last few entries, not the whole file.
+			assistantAt = at;
+			break;
+		}
+		if (entry.type === "custom" && entry.customType === "cache-keepalive") {
+			if (keepaliveAt === undefined && rewrittenAt === undefined && keepaliveWarmed(entry.data, options.model, options.provider)) {
+				keepaliveAt = at;
+			}
+			continue;
+		}
+		if (entry.type !== undefined && REWRITE_ENTRIES.has(entry.type)) rewrittenAt ??= at;
+	}
+	if (assistantAt !== undefined && (keepaliveAt === undefined || assistantAt >= keepaliveAt)) {
+		return { at: assistantAt, source: "assistant" };
+	}
+	if (keepaliveAt !== undefined) return { at: keepaliveAt, source: "keepalive" };
+	return { source: "none" };
+}
+
 /** The router's published next model, if it was published after the latest response. */
 export function nextModel(entries: readonly SessionEntry[]): Next | undefined {
 	const last = lastResponse(entries);
@@ -697,11 +785,6 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 	};
 
 	/**
-	 * Whether the provider's cache entry for this session has expired, in which case the next request
-	 * writes the whole prefix whatever we do. Measured from the last assistant message: only provider
-	 * requests refresh a cache entry, so a tool that ran for an hour does not count as activity.
-	 */
-	/**
 	 * Why the next request will rewrite the whole prefix, if we can tell. Expiry is
 	 * measured against the provider's TTL; `drift` is a system prompt that differs
 	 * from the one the model was last sent — context files are re-read at session
@@ -733,23 +816,29 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 		}
 	};
 
-	const cacheState = (ctx: ExtensionContext, nextKey: string | undefined): { cold: boolean; ageMs?: number; ttlMs: number } => {
+	/**
+	 * Whether the provider's cache entry for this session has expired, in which case the next request
+	 * writes the whole prefix whatever we do. Measured from `freshnessAnchor`: a completed request or a
+	 * successful `pi-cache-keepalive` warm, whichever is newer. A tool that ran for an hour still does
+	 * not count as activity, but an idle session that someone kept warm does.
+	 */
+	const cacheState = (
+		ctx: ExtensionContext,
+		nextKey: string | undefined,
+	): { cold: boolean; ageMs?: number; ttlMs: number; source: CacheAnchorSource } => {
 		const retention = process.env.PI_CACHE_RETENTION === "long" ? "long" : "short";
 		const parts = nextKey === undefined ? undefined : splitModelKey(nextKey);
 		const model = (parts !== undefined ? ctx.modelRegistry.find(parts.provider, parts.id) : ctx.model) as
 			| { promptCache?: { short?: number; long?: number } }
 			| undefined;
 		const ttlMs = (model?.promptCache?.[retention] ?? (retention === "long" ? 3600 : 300)) * 1000;
-		const entries = ctx.sessionManager.getEntries() as SessionEntry[];
-		for (let i = entries.length - 1; i >= 0; i--) {
-			const entry = entries[i] as unknown as { type?: string; timestamp?: string; message?: { role?: string } };
-			if (entry.type !== "message" || entry.message?.role !== "assistant" || typeof entry.timestamp !== "string") continue;
-			const at = Date.parse(entry.timestamp);
-			if (!Number.isFinite(at)) continue;
-			const ageMs = Date.now() - at;
-			return { cold: ageMs > ttlMs, ageMs, ttlMs };
-		}
-		return { cold: false, ttlMs };
+		const anchor = freshnessAnchor(ctx.sessionManager.getEntries() as SessionEntry[], {
+			model: parts?.id ?? ctx.model?.id,
+			provider: parts?.provider ?? ctx.model?.provider,
+		});
+		if (anchor.at === undefined) return { cold: false, ttlMs, source: anchor.source };
+		const ageMs = Date.now() - anchor.at;
+		return { cold: ageMs > ttlMs, ageMs, ttlMs, source: anchor.source };
 	};
 
 	/** The summarisers to try, in order, resolved against the registry. `"current"` is the next model. */
@@ -887,7 +976,7 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 			skipBelow,
 		});
 		log(
-			`${boundary} tokens=${r.tokens} window=${r.window} next=${r.next?.model ?? "-"} switching=${r.switching} cold=${cache.cold}${cache.ageMs === undefined ? "" : ` age=${Math.round(cache.ageMs / 60_000)}m/${Math.round(cache.ttlMs / 60_000)}m`} -> ${decision.compact ? `${decision.tier} (line ${decision.line})` : decision.reason}`,
+			`${boundary} tokens=${r.tokens} window=${r.window} next=${r.next?.model ?? "-"} switching=${r.switching} cold=${cache.cold}${cache.ageMs === undefined ? "" : ` age=${Math.round(cache.ageMs / 60_000)}m/${Math.round(cache.ttlMs / 60_000)}m`} src=${cache.source} -> ${decision.compact ? `${decision.tier} (line ${decision.line})` : decision.reason}`,
 		);
 		if (!decision.compact) return undefined;
 		if (config.dryRun) {
@@ -967,7 +1056,7 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 			skipBelow,
 		});
 		log(
-			`upfront(${why}) bustLine=${config.bustTokens} tokens=${r.tokens} window=${r.window} switching=${r.switching} bust=${bust ?? "-"}${cache.ageMs === undefined ? "" : ` age=${Math.round(cache.ageMs / 60_000)}m`} -> ${decision.compact ? `${decision.tier}${decision.compact && decision.bust ? `:${decision.bust}` : ""} (line ${decision.line})` : decision.reason}`,
+			`upfront(${why}) bustLine=${config.bustTokens} tokens=${r.tokens} window=${r.window} switching=${r.switching} bust=${bust ?? "-"}${cache.ageMs === undefined ? "" : ` age=${Math.round(cache.ageMs / 60_000)}m`} src=${cache.source} -> ${decision.compact ? `${decision.tier}${decision.compact && decision.bust ? `:${decision.bust}` : ""} (line ${decision.line})` : decision.reason}`,
 		);
 		if (!decision.compact) return;
 		if (config.dryRun) {
