@@ -686,12 +686,18 @@ const log = (message: string) => {
 };
 
 const FAILURE_BACKOFF_MS = 60_000;
-/** An upfront compaction holds the first message; give up rather than hang if a summariser stalls. */
 /**
- * How long an upfront compaction may hold the first message. 300s covers a `max` thinking summary
- * of a 100k prefix (~65s measured) with room for a slower one, and still ends well before a hang.
+ * When to say an upfront compaction is taking longer than it should. 300s covers a `max` thinking
+ * summary of a 100k prefix (~65s measured) with room to spare; a switch compaction of 231k tokens
+ * with `max` once took 364s, which is the case this notice exists for.
  */
-const COMPACT_UPFRONT_TIMEOUT_MS = 300_000;
+const COMPACT_UPFRONT_NOTICE_MS = 300_000;
+/**
+ * When to stop waiting for it. Not a claim that it failed: returning early releases nothing, because
+ * pi holds the first request on the compaction it started. This only bounds how long this handler
+ * stays pending, so the summary is free to land afterwards — which is what the notice says.
+ */
+const COMPACT_UPFRONT_ABANDON_MS = 900_000;
 const fmt = (n: number) => (n >= 1000 ? `${Math.round(n / 100) / 10}k` : String(n));
 
 /** The footer key the compaction indicator owns; nothing else writes it. */
@@ -700,6 +706,31 @@ const INDICATOR_KEY = "compaction";
 export function indicatorText(label: string, tokens: number | undefined, elapsedMs: number): string {
 	const seconds = Math.max(0, Math.round(elapsedMs / 1000));
 	return `⧗ compacting ${label}${tokens === undefined ? "" : ` · ${fmt(tokens)}`} · ${seconds}s`;
+}
+
+/** How an upfront compaction ended, as far as the first request is concerned. */
+export type UpfrontOutcome = "compacted" | "failed" | "abandoned" | "running";
+
+/**
+ * What to say about an upfront compaction. Passing the notice deadline is `running`, never a
+ * failure: pi keeps the first request on the compaction either way, so returning early frees nothing
+ * and "could not compact" would report a failure that did not happen — measured on a 231k switch
+ * compaction that summed in 364s, after the old ceiling had already announced failure, and whose
+ * request still went out compacted.
+ */
+export function upfrontText(outcome: UpfrontOutcome, tokens: number, line: number, window: number, elapsedMs: number): string {
+	const at = `at ${fmt(tokens)} (line ${fmt(line)} of ${fmt(window)})`;
+	const seconds = (Math.max(0, elapsedMs) / 1000).toFixed(1);
+	switch (outcome) {
+		case "compacted":
+			return `compaction-percent: compacted before the first request ${at} in ${seconds}s`;
+		case "failed":
+			return `compaction-percent: could not compact before the first request ${at} in ${seconds}s`;
+		case "abandoned":
+			return `compaction-percent: gave up waiting after ${seconds}s; the summary may still land`;
+		case "running":
+			return `compaction-percent: still compacting before the first request ${at} · ${Math.round(Math.max(0, elapsedMs) / 1000)}s`;
+	}
 }
 
 export default function compactionPercent(pi: ExtensionAPI): void {
@@ -1018,6 +1049,9 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 	 *
 	 * `ctx.compact()` is safe at these two points because nothing is in flight: it aborts nothing, and
 	 * its `session_before_compact` path summarises with the same list as the boundary drafts.
+	 *
+	 * A user model switch is the third caller: `before_agent_start` runs before the request is built,
+	 * so that first request waits on the compaction and goes out already compacted.
 	 */
 	/**
 	 * Read the session's own record once: the prompt the model was last sent, and the
@@ -1070,19 +1104,28 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 		const started = Date.now();
 		startIndicator(ctx, why, decision.tokens);
 		try {
-			const finished = await new Promise<boolean>((done) => {
-				ctx.compact({ onComplete: () => done(true), onError: () => done(false) });
-				// A summariser that never answers must not hold the first message forever.
-				setTimeout(() => done(false), COMPACT_UPFRONT_TIMEOUT_MS).unref?.();
+			// The wait does not end at the notice: the message is already held by pi's compaction lock,
+			// so the only honest thing the deadline can do is say it is slow and keep waiting.
+			const outcome = await new Promise<UpfrontOutcome>((done) => {
+				ctx.compact({ onComplete: () => done("compacted"), onError: () => done("failed") });
+				setTimeout(() => {
+					ctx.ui.notify(upfrontText("running", decision.tokens, decision.line, decision.window, Date.now() - started), "info");
+				}, COMPACT_UPFRONT_NOTICE_MS).unref?.();
+				setTimeout(() => done("abandoned"), COMPACT_UPFRONT_ABANDON_MS).unref?.();
 			});
-			if (finished) {
+			if (outcome === "compacted") {
 				judge = decision.tokens;
 				skipBelow = undefined;
 				warnedFailure = false;
+			} else {
+				// A compaction that failed or is still running must not be started again by the next
+				// boundary while it may yet land: the boundary path backs off the same way.
+				backoffUntil = Date.now() + FAILURE_BACKOFF_MS;
 			}
+			log(`  upfront ${outcome} after ${((Date.now() - started) / 1000).toFixed(1)}s`);
 			ctx.ui.notify(
-				`compaction-percent: ${finished ? "compacted" : "could not compact"} before the first request at ${fmt(decision.tokens)} (line ${fmt(decision.line)} of ${fmt(decision.window)}) in ${((Date.now() - started) / 1000).toFixed(1)}s`,
-				finished ? "info" : "warning",
+				upfrontText(outcome, decision.tokens, decision.line, decision.window, Date.now() - started),
+				outcome === "compacted" ? "info" : "warning",
 			);
 		} finally {
 			inFlight = false;

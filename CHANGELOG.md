@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.8.3
+
+- **A slow upfront compaction is no longer reported as a failure.** On a model switch, the first
+  request is held on the compaction pi has already started, so returning at the old 300 s ceiling
+  released nothing — it only replaced an honest "still working" with a false "could not compact".
+  Measured on session `01a20966`: 231k tokens, `deepseek-v4.1-flash` at `max`, 364 s; the notice said
+  "could not compact … in 300.0s" and the compaction wrote its summary 64 s later, with the request
+  going out compacted (57k written) as intended. Now: at 300 s the extension says it is still
+  compacting and keeps waiting; at 900 s it stops waiting and says the summary may still land.
+  Neither is a `warning`; only a real `onError` says "could not".
+- **A failed or still-running upfront compaction backs off 60 s**, like the boundary path, so the
+  next boundary cannot start a second summary while the first may yet land.
+
+
 ## 2.8.2
 
 - **A keepalive warm counts as cache activity.** `expired` was measured from the last assistant

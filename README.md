@@ -105,10 +105,13 @@ pi appends it without an abort and rebuilds the context before the next request,
 model actually sees), never between a tool call and its result, keeping about `keepRecentTokens` of the
 newest messages and carrying a previous summary forward.
 
-The exception is the upfront path: `session_start` and an aborted run's `agent_settled` have no run
-to abort, so those two use `ctx.compact()` directly and summarise through the same
-`session_before_compact` handler. The first message waits for the result (bounded at 300 s), so the
-request it triggers is already on the compacted context.
+The exception is the upfront path: `session_start`, an aborted run's `agent_settled` and a user
+model switch's `before_agent_start` have no run to abort, so those three use `ctx.compact()` directly
+and summarise through the same `session_before_compact` handler. The first message waits for the
+result, so the request it triggers is already on the compacted context. Waiting is the only honest
+option: pi holds that request on the compaction it started, so returning early frees nothing — past
+300 s the extension says it is still compacting and keeps waiting, and only at 900 s does it stop
+waiting (the summary may still land). Neither case is reported as a failure.
 
 Summaries are written by `compactionModels`, an ordered list tried until one answers — a quota-blocked
 provider or a bad key just moves to the next entry. `"current"` means the model this session is already
@@ -120,9 +123,11 @@ window.
 `compactionThinking` sets the summariser's own thinking level. Measured on a 94.5k prefix with
 `deepseek-v4.1-flash`: `off` wrote a 19.9k-char summary in 42 s for $0.0122; `max` spent 1,506
 reasoning tokens, wrote 25.7k chars in 65 s for $0.0141, and carried noticeably more of the concrete
-numbers (exact costs, versions, window sizes) that the summary exists to preserve. The level must be
-one the summariser model supports — `deepseek-v4.1-flash` offers `off`, `low`, `high`, `max`.
-`scripts/summariser-thinking.mjs` replays a real session through both levels to re-measure.
+numbers (exact costs, versions, window sizes) that the summary exists to preserve. At 231k tokens
+`max` scales badly: 3,716 reasoning tokens and an 8.0k-token summary took 364 s, which is why this
+workstation runs `high`. The level must be one the summariser model supports —
+`deepseek-v4.1-flash` offers `off`, `low`, `high`, `max`. `scripts/summariser-thinking.mjs` replays
+a real session through every level to re-measure.
 
 ## Install
 
