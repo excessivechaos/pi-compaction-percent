@@ -97,5 +97,15 @@ const is = (a, b, label) => { assert.equal(a, b, label); checks++; };
 	is(m.readThinking(undefined), "off", "an absent level is off");
 	is(m.DEFAULT_CONFIG.compactionThinking, "off", "the default stays off");
 	ok(m.THINKING_LEVELS.includes("xhigh") && m.THINKING_LEVELS.includes("max"), "every pi level is offered");
+	const perModel = m.readThinkingByModel({
+		"openai-codex/gpt-6-luna": " max ",
+		"anthropic/claude-haiku-5-5": "high",
+		"anthropic/claude-sonnet-5-5": "invalid",
+	});
+	is(perModel["openai-codex/gpt-6-luna"], "max", "per-model max override is trimmed");
+	is(perModel["anthropic/claude-haiku-5-5"], "high", "per-model fallback override is kept");
+	is(Object.keys(perModel).length, 2, "invalid per-model levels are dropped");
+	is(m.summariserThinking({ compactionThinking: "low", compactionThinkingByModel: perModel }, "openai-codex/gpt-6-luna"), "max", "model override beats the global level");
+	is(m.summariserThinking({ compactionThinking: "low", compactionThinkingByModel: perModel }, "other/model"), "low", "unconfigured models use the global level");
 
 console.log(`ok ${checks} checks`);

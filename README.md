@@ -117,7 +117,9 @@ using, and an empty list means pi native. `/compact` and overflow recovery use t
 path a failed compaction writes nothing and pauses automatic compaction — pi's overflow recovery still guards the
 window.
 
-`compactionThinking` sets the summariser's own thinking level. Measured on a 94.5k prefix with
+`compactionThinking` sets the summariser's default thinking level; `compactionThinkingByModel` can
+override it per provider/model. That lets a list use (for example) Luna at `max`, then Haiku at
+`high` if Luna fails. Measured on a 94.5k prefix with
 `deepseek-v4.1-flash`: `off` wrote a 19.9k-char summary in 42 s for $0.0122; `max` spent 1,506
 reasoning tokens, wrote 25.7k chars in 65 s for $0.0141, and carried noticeably more of the concrete
 numbers (exact costs, versions, window sizes) that the summary exists to preserve. At 231k tokens
@@ -165,6 +167,8 @@ serialized conversation, so a 256k model cannot summarise a 500k compaction.
 ```json
 { "enabled": true, "percent": 40, "forcedPercent": 60, "marginPercent": 5,
   "compactionModels": ["commandcode/reflection/beam:free", "current"],
+  "compactionThinking": "high",
+  "compactionThinkingByModel": { "openai-codex/gpt-6-luna": "max" },
   "dryRun": false }
 ```
 
@@ -177,7 +181,8 @@ serialized conversation, so a 256k model cannot summarise a 500k compaction.
 | `marginTokens` | 50000 | how far a model switch lowers the soft line |
 | `bustTokens` | 150000 | compact before a known prefix rewrite (expired cache, changed system prompt) |
 | `compactionModels` | `["current"]` | summarisers tried in order; `"current"` = the model already serving; `[]` = pi native |
-| `compactionThinking` | `"off"` | thinking level for the summariser: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| `compactionThinking` | `"off"` | default thinking level for summarisers: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| `compactionThinkingByModel` | `{}` | per-model thinking overrides, keyed by `provider/modelId`; overrides the default above |
 | `dryRun` | false | decide and log, never write |
 
 ## Commands
@@ -189,6 +194,8 @@ serialized conversation, so a 256k model cannot summarise a 500k compaction.
 /compact-pct margin 50k       switch and cold-cache margin
 /compact-pct fraction 0.9     ceiling on the hard line, as a fraction of the window
 /compact-pct model beam:free,current   ordered list ("none" = pi native)
+/compact-pct thinking high             default summariser thinking level
+/compact-pct thinking-model provider/model=max,...   per-model overrides ("none" clears)
 /compact-pct on|off|dry-run
 ```
 

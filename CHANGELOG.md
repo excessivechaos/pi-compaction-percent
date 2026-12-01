@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.9.0
+
+- **Summariser thinking can be set per model.** `compactionThinkingByModel` overrides the default
+  `compactionThinking`, so a fallback can use a different effort from the primary.
+  `/compact-pct thinking-model provider/model=level,...` updates the overrides.
+
 ## 2.8.3
 
 - **A slow upfront compaction is no longer reported as a failure.** On a model switch, the first

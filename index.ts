@@ -89,9 +89,11 @@ export interface CompactionPercentConfig {
 	 * Thinking level for the summariser itself (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`,
 	 * `max`). Measured on a 94.5k prefix with deepseek-v4.1-flash: `max` spent 1,506 reasoning
 	 * tokens, took 65s instead of 42s, cost $0.002 more, and kept a fifth more of the concrete
-	 * numbers. The value must be an effort the summariser model supports.
+	 * numbers. The value must be an effort the summariser model supports; model-specific values override it.
 	 */
 	compactionThinking: string;
+	/** Per-model thinking overrides, keyed by `provider/modelId`. */
+	compactionThinkingByModel: Record<string, string>;
 	/** Decide and log, never compact. */
 	dryRun: boolean;
 }
@@ -106,6 +108,7 @@ export const DEFAULT_CONFIG: CompactionPercentConfig = {
 	marginTokens: 50_000,
 	compactionModels: ["current"],
 	compactionThinking: "off",
+	compactionThinkingByModel: {},
 	dryRun: false,
 };
 
@@ -169,6 +172,21 @@ export function readThinking(value: unknown): string {
 	return typeof value === "string" && THINKING_LEVELS.includes(value.trim()) ? value.trim() : DEFAULT_CONFIG.compactionThinking;
 }
 
+/** Accept only known thinking levels in a `provider/modelId` override map. */
+export function readThinkingByModel(value: unknown): Record<string, string> {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) return {};
+	return Object.fromEntries(Object.entries(value).flatMap(([key, level]) => {
+		const model = key.trim();
+		const thinking = typeof level === "string" ? level.trim() : "";
+		return model && THINKING_LEVELS.includes(thinking) ? [[model, thinking]] : [];
+	}));
+}
+
+/** Resolve the effort for one summariser, falling back to the global setting. */
+export function summariserThinking(config: Pick<CompactionPercentConfig, "compactionThinking" | "compactionThinkingByModel">, modelKey: string): string {
+	return config.compactionThinkingByModel[modelKey] ?? config.compactionThinking;
+}
+
 /** Keep the hard line at or above the soft line, whatever the file says. */
 export function normalize(config: CompactionPercentConfig): CompactionPercentConfig {
 	const hard = Math.max(1_000, readTokens(config.hardTokens, DEFAULT_CONFIG.hardTokens));
@@ -198,6 +216,7 @@ export function loadConfig(path = CONFIG_PATH): CompactionPercentConfig {
 			marginTokens: readTokens(raw.marginTokens, DEFAULT_CONFIG.marginTokens),
 			compactionModels: readModels(raw),
 			compactionThinking: readThinking(raw.compactionThinking),
+			compactionThinkingByModel: readThinkingByModel(raw.compactionThinkingByModel),
 			dryRun: typeof raw.dryRun === "boolean" ? raw.dryRun : DEFAULT_CONFIG.dryRun,
 		});
 	} catch {
@@ -957,7 +976,7 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 					signal,
 					undefined,
 					previousSummary,
-					config.compactionThinking,
+					summariserThinking(config, key),
 					ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry) as never,
 				), signal);
 				signal.throwIfAborted();
@@ -1300,7 +1319,7 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 						undefined,
 						event.customInstructions,
 						signal,
-						config.compactionThinking,
+						summariserThinking(config, key),
 						ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry) as never,
 					), signal);
 					signal.throwIfAborted();
@@ -1327,11 +1346,14 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 	const statusText = (ctx: ExtensionContext) => {
 		const r = resolve(ctx);
 		const l = r.window === undefined ? undefined : lines(config, r.window, r.switching);
+		const thinkingOverrides = Object.entries(config.compactionThinkingByModel)
+			.map(([model, level]) => `${model}=${level}`)
+			.join(", ");
 		return [
 			`compaction-percent ${config.enabled ? "on" : "off"}${paused ? " (paused)" : ""} · soft ${fmt(config.softTokens)} · hard ${fmt(config.hardTokens)} (≤${Math.round(config.hardWindowFraction * 100)}% of window) · margin ${fmt(config.marginTokens)}${config.dryRun ? " · dry-run" : ""}`,
 			`next model ${r.next ? `${r.next.model} (${r.next.source})` : ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "—"}${r.switching ? " · SWITCHING" : ""} · window ${r.window === undefined ? "—" : r.window.toLocaleString()}`,
 			`context ${r.tokens === undefined ? "—" : r.tokens.toLocaleString()}${l ? ` · soft line ${l.soft.toLocaleString()} · hard line ${l.hard.toLocaleString()}` : ""}`,
-			`summaries by ${config.compactionModels.join(" -> ") || "(pi native)"} · thinking ${config.compactionThinking} · ${CONFIG_PATH}`,
+			`summaries by ${config.compactionModels.join(" -> ") || "(pi native)"} · thinking ${config.compactionThinking}${thinkingOverrides ? ` (overrides: ${thinkingOverrides})` : ""} · ${CONFIG_PATH}`,
 		].join("\n");
 	};
 
@@ -1354,6 +1376,21 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 			if (!THINKING_LEVELS.includes(value)) return ctx.ui.notify(`compaction-percent: thinking must be one of ${THINKING_LEVELS.join(", ")}`, "warning");
 			return save({ ...config, compactionThinking: value }, `compaction-percent thinking ${value}`);
 		}
+		if (verb === "thinking-model" || verb === "thinking-models") {
+			if (!value) return ctx.ui.notify(statusText(ctx), "info");
+			if (value.trim() === "none") return save({ ...config, compactionThinkingByModel: {} }, "per-model summariser thinking overrides cleared");
+			const overrides: Record<string, string> = {};
+			for (const item of value.split(",")) {
+				const split = item.lastIndexOf("=");
+				const model = item.slice(0, split).trim();
+				const level = item.slice(split + 1).trim();
+				if (split < 1 || !model || !THINKING_LEVELS.includes(level)) {
+					return ctx.ui.notify(`usage: /compact-pct thinking-model provider/model=level[,provider/model=level] · levels: ${THINKING_LEVELS.join(", ")}`, "error");
+				}
+				overrides[model] = level;
+			}
+			return save({ ...config, compactionThinkingByModel: overrides }, `per-model summariser thinking: ${Object.entries(overrides).map(([model, level]) => `${model}=${level}`).join(", ")}`);
+		}
 		if (verb === "model" || verb === "models") {
 			if (!value) return ctx.ui.notify(statusText(ctx), "info");
 			if (value.trim() === "none" || value.trim() === "pi") return save({ ...config, compactionModels: [] }, "summaries: pi native only");
@@ -1373,7 +1410,7 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 			return f === 0 ? ctx.ui.notify("fraction: 0 < f ≤ 1, for example /compact-pct fraction 0.9", "error") : save({ ...config, hardWindowFraction: f }, `hard line caps at ${Math.round(f * 100)}% of the window`);
 		}
 		const n = readTokenArg(verb === "soft" ? value : verb);
-		if (n === undefined) return ctx.ui.notify("usage: /compact-pct [status|<tokens, e.g. 250k>|soft <n>|hard <n>|margin <n>|fraction <f>|model <a,b,current|none>|on|off|dry-run]", "error");
+		if (n === undefined) return ctx.ui.notify("usage: /compact-pct [status|<tokens, e.g. 250k>|soft <n>|hard <n>|margin <n>|fraction <f>|model <a,b,current|none>|thinking <level>|thinking-model <provider/model=level,...>|on|off|dry-run]", "error");
 		return save({ ...config, softTokens: n }, `soft line ${fmt(n)}`);
 	};
 	pi.registerCommand("compaction-percent", { description: "Compaction thresholds: /compaction-percent [status|<soft%>|forced <n>|margin <n>|model <key>|on|off|line|dry-run]", handler: command });
