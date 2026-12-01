@@ -1,96 +1,112 @@
 import assert from "node:assert/strict";
-import { readdirSync } from "node:fs";
-import { homedir } from "node:os";
+import { readdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
-/** PI_PI_DIR wins; otherwise the newest installed release, so an update does not strand the tests. */
-function piDir() {
-	if (process.env.PI_PI_DIR) return process.env.PI_PI_DIR;
-	const base = join(homedir(), ".pi", "agent", "install", "releases");
-	const versions = readdirSync(base).filter((v) => /^\d+\.\d+\.\d+$/.test(v));
-	versions.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-	return join(base, versions.at(-1));
-}
-const PI_DIR = piDir();
-const { createJiti } = await import(`${PI_DIR}/node_modules/jiti/lib/jiti.mjs`);
-const j = createJiti(import.meta.url, { interopDefault: true, moduleCache: false, alias: {
-	"@earendil-works/pi-coding-agent": `${PI_DIR}/node_modules/@earendil-works/pi-coding-agent/dist/index.js`,
-	"@earendil-works/pi-ai": `${PI_DIR}/node_modules/@earendil-works/pi-ai/dist/index.js`,
-	typebox: `${PI_DIR}/node_modules/typebox/build/index.mjs` } });
+const base = join(homedir(), ".pi/agent/install/releases");
+const versions = readdirSync(base).filter(v => /^\d+\.\d+\.\d+$/.test(v)).sort((a,b) => a.localeCompare(b, undefined, {numeric:true}));
+const root = process.env.PI_PI_DIR ?? join(base, versions.at(-1));
+const dir = mkdtempSync(join(tmpdir(), "compact-cancel-"));
+process.env.PI_CODING_AGENT_DIR = dir;
+writeFileSync(join(dir, "compaction-percent.json"), JSON.stringify({enabled:true, softTokens:250000, hardTokens:300000, compactionModels:["test/summary"]}));
+const { createJiti } = await import(`${root}/node_modules/jiti/lib/jiti.mjs`);
+const j = createJiti(import.meta.url, {interopDefault:true, moduleCache:false, alias:{
+  "@earendil-works/pi-coding-agent":`${root}/node_modules/@earendil-works/pi-coding-agent/dist/index.js`,
+  "@earendil-works/pi-ai":`${root}/node_modules/@earendil-works/pi-ai/dist/index.js`,
+  typebox:`${root}/node_modules/typebox/build/index.mjs`
+}});
 const m = await j.import(new URL("../index.ts", import.meta.url).pathname);
+function fixture(entries = []) {
+  const handlers = {}, commands = {}, notices = [], working = [], visible = [];
+  let listener, callback, compacted = 0, aborted = 0, stale = false;
+  const pi = {on:(n,f) => handlers[n]=f, registerCommand:(n,c) => commands[n]=c.handler,
+    appendEntry:(customType,data) => entries.push({type:"custom",customType,data})};
+  m.default(pi);
+  const ui = {notify:(...a)=>notices.push(a), setWorkingMessage:t=>working.push(t), setWorkingVisible:v=>visible.push(v),
+    setStatus:()=>assert.fail("must not write a footer indicator"), setEditorText:()=>{},
+    onTerminalInput:f=>{listener=f; return ()=>{listener=undefined;};}};
+  const ctx = {hasUI:true, get ui(){if(stale) throw Error("stale context"); return ui;},
+    getContextUsage:()=>({tokens:400000,contextWindow:1000000}),
+    sessionManager:{getEntries:()=>entries, buildSessionProjection:()=>({entries:[]})},
+    model:{provider:"test",id:"main"},
+    modelRegistry:{find:()=>({provider:"test",id:"summary",contextWindow:1000000,maxTokens:8192}), streamSimple:()=>{throw Error("quota exhausted");}},
+    getSystemPrompt:()=>"", isIdle:()=>true, compact:o=>{compacted++; callback=o;}, abort:()=>{aborted++;}};
+  return {handlers,commands,ctx,notices,working,visible,entries,
+    esc:()=>listener?.("\x1b"), callback:()=>callback, compacted:()=>compacted, aborted:()=>aborted,
+    listener:()=>listener, stale:()=>{stale=true;}};
+}
+try {
+  // Opening a large session leaves commands usable and does not start billable work.
+  const f=fixture();
+  await f.handlers.session_start({reason:"resume"},f.ctx);
+  assert.equal(f.compacted(),0);
+  await f.handlers.before_agent_start({},f.ctx);
+  assert.equal(f.compacted(),0,"before_agent_start must never await native compaction");
+  const work=f.handlers.input({text:"hello"},f.ctx);
+  assert.equal(f.compacted(),1);
+  assert.equal(f.working.length,0,"native compaction owns its own display");
+  assert.deepEqual(f.esc(),{consume:true});
+  await work;
+  assert.equal(f.aborted(),1);
+  assert.equal(f.listener(),undefined);
+  await f.handlers.agent_settled({aborted:true},f.ctx);
+  await f.handlers.input({text:"hello"},f.ctx);
+  assert.equal(f.compacted(),1,"Esc must not retrigger compaction");
+  const resumed=fixture(f.entries);
+  await resumed.handlers.session_start({reason:"resume"},resumed.ctx);
+  await resumed.handlers.input({text:"hello"},resumed.ctx);
+  assert.equal(resumed.compacted(),0,"pause survives resume");
 
-let checks = 0;
-const ok = (value, label) => { assert.ok(value, label); checks++; };
-const is = (a, b, label) => { assert.equal(a, b, label); checks++; };
+  // Shutdown releases a pending wait and removes timers before ctx becomes stale.
+  const shut=fixture();
+  const pending=shut.handlers.input({text:"hello"},shut.ctx);
+  shut.handlers.session_shutdown({reason:"resume"},shut.ctx);
+  shut.stale();
+  await pending;
+  shut.callback().onComplete(); // late completion must not use the stale context
 
-// ---- the line itself: what, how much, how long --------------------------------------------
-	is(m.indicatorText("soft", 240_000, 12_400), "⧗ compacting soft · 240k · 12s", "tier, size, seconds");
-	is(m.indicatorText("bust:expired", undefined, 300), "⧗ compacting bust:expired · 0s", "no size when unknown");
-	is(m.indicatorText("resume", 1_200_000, 0), "⧗ compacting resume · 1200k · 0s", "large counts stay in k, as the notices do");
+  // Completion removes listeners; callback-only native API does not leak the notice timer.
+  const done=fixture();
+  const completing=done.handlers.input({text:"hello"},done.ctx);
+  done.callback().onComplete();
+  await completing;
+  assert.equal(done.listener(),undefined);
+  done.handlers.session_shutdown({reason:"reload"},done.ctx);
+  done.stale();
 
-// ---- a resume paints, ticks, and clears ---------------------------------------------------
-	const handlers = {};
-	const pi = { on: (name, fn) => { handlers[name] = fn; }, appendEntry: () => {}, registerCommand: () => {} };
-	m.default(pi);
-	const statuses = [];
-	let compacted = 0;
-	const ctx = {
-		ui: { notify: () => {}, setStatus: (key, text) => statuses.push([key, text]) },
-		getContextUsage: () => ({ tokens: 400_000, contextWindow: 1_000_000 }),
-		sessionManager: { getEntries: () => [] },
-		model: { provider: "anthropic", id: "claude-opus-5-5" },
-		modelRegistry: { find: () => ({ contextWindow: 1_000_000 }) },
-		getSystemPrompt: () => "",
-		compact: (options) => { compacted++; setTimeout(() => options?.onComplete?.(), 1200); },
-	};
-	await handlers.session_start({ type: "session_start", reason: "resume" }, ctx);
-	is(compacted, 1, "the resume compacted");
-	is(statuses[0][0], "compaction", "it writes its own footer key");
-	ok(statuses[1][1].startsWith("⧗ compacting resume · 400k · "), `the first paint reads ${statuses[1][1]}`);
-	const ticked = statuses.filter(([, text]) => text !== undefined && !text.endsWith("· 0s"));
-	ok(ticked.length >= 1, "the line ticks while the summary runs");
-	is(statuses.at(-1)[1], undefined, "and clears when it ends");
-	const painted = statuses.length;
-	await new Promise((done) => setTimeout(done, 1100));
-	is(statuses.length, painted, "no paint after the end: the timer was cleared");
+  // Native hook abort must cancel, never fall through to another summarizer/native fallback.
+  const hook=fixture();
+  const controller=new AbortController(); controller.abort();
+  assert.deepEqual(await hook.handlers.session_before_compact({signal:controller.signal,preparation:{}},hook.ctx),{cancel:true});
+  assert.equal(hook.listener(),undefined);
 
-// ---- no compaction, no paint -------------------------------------------------------------
-	const quietHandlers = {};
-	m.default({ on: (name, fn) => { quietHandlers[name] = fn; }, appendEntry: () => {}, registerCommand: () => {} });
-	const quietStatuses = [];
-	let quietCompacted = 0;
-	const quietCtx = {
-		ui: { notify: () => {}, setStatus: (key, text) => quietStatuses.push([key, text]) },
-		getContextUsage: () => ({ tokens: 10_000, contextWindow: 1_000_000 }),
-		sessionManager: { getEntries: () => [] },
-		model: { provider: "anthropic", id: "claude-opus-5-5" },
-		modelRegistry: { find: () => ({ contextWindow: 1_000_000 }) },
-		getSystemPrompt: () => "",
-		compact: () => { quietCompacted++; },
-	};
-// ---- a boundary compaction paints before it summarises ------------------------------------
-	// Its own factory: the resume above left a judge that would floor this boundary out.
-	const boundaryHandlers = {};
-	m.default({ on: (name, fn) => { boundaryHandlers[name] = fn; }, appendEntry: () => {}, registerCommand: () => {} });
-	const boundaryStatuses = [];
-	const boundaryCtx = {
-		ui: { notify: () => {}, setStatus: (key, text) => boundaryStatuses.push([key, text]) },
-		getContextUsage: () => ({ tokens: 400_000, contextWindow: 1_000_000 }),
-		sessionManager: { getEntries: () => [] },
-		model: { provider: "anthropic", id: "claude-opus-5-5" },
-		modelRegistry: { find: () => ({ contextWindow: 1_000_000 }), streamSimple: () => { throw new Error("no summariser in this test"); } },
-		getSystemPrompt: () => "",
-		compact: () => { throw new Error("a boundary compaction returns entries; it never calls ctx.compact"); },
-	};
-	await boundaryHandlers.agent_before_settle({ entries: [], toolResults: [], outcome: "completed" }, boundaryCtx);
-	ok(
-		boundaryStatuses.some(([, text]) => typeof text === "string" && /^⧗ compacting (soft|hard) · 400k · /.test(text)),
-		"the boundary paints its tier and size",
-	);
-	is(boundaryStatuses.at(-1)[1], undefined, "and clears after the summary, success or not");
+  // Genuine summarizer failure retains the native-model fallback.
+  const fail=fixture();
+  const preparation={messagesToSummarize:[],turnPrefixMessages:[],isSplitTurn:false,previousSummary:undefined,settings:{reserveTokens:16384},fileOps:{read:new Set(),written:new Set(),edited:new Set()},firstKeptEntryId:"x",tokensBefore:400000};
+  assert.equal(await fail.handlers.session_before_compact({signal:new AbortController().signal,preparation},fail.ctx),undefined);
+  assert.ok(fail.notices.some(([text])=>text.includes("pi summarises instead")));
 
-	// Below the soft line nothing compacts, so nothing is painted either.
-	await quietHandlers.session_start({ type: "session_start", reason: "resume" }, quietCtx);
-	is(quietStatuses.length === 0, quietCompacted === 0, "the footer is painted exactly when a compaction starts");
+  // A provider that ignores abort cannot keep the hook waiting or land a late summary.
+  const stuck=fixture();
+  let requested=false, finishProvider;
+  stuck.ctx.modelRegistry.streamSimple=()=>{requested=true; return {result:()=>new Promise(resolve=>{finishProvider=resolve;})};};
+  const abort=new AbortController();
+  const waiting=stuck.handlers.session_before_compact({signal:abort.signal,preparation},stuck.ctx);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(requested,"the provider request actually started");
+  abort.abort();
+  assert.deepEqual(await waiting,{cancel:true});
+  assert.equal(stuck.listener(),undefined);
+  finishProvider({stopReason:"stop",content:[{type:"text",text:"late summary"}],usage:{}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(!stuck.notices.some(([text])=>text.includes("pi summarises instead")),"aborting must not start fallback");
 
-console.log(`ok ${checks} checks`);
+  // Boundary summaries use the normal working area, not the bottom footer.
+  const boundary=fixture();
+  await boundary.handlers.agent_before_settle({entries:[],outcome:"completed"},boundary.ctx);
+  assert.ok(boundary.working.some(t=>typeof t==="string" && t.includes("esc to cancel")));
+  assert.equal(boundary.working.at(-1),undefined);
+  assert.equal(boundary.visible.at(-1),false);
+  assert.equal(boundary.listener(),undefined);
+  console.log("indicator/cancellation: passed");
+} finally { rmSync(dir,{recursive:true,force:true}); }

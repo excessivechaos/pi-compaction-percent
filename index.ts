@@ -12,11 +12,8 @@
  * They are token counts, not percentages: carrying context costs the same per token on a 500k model as
  * on a 1M one. A model that cannot hold the hard line caps at `hardWindowFraction` (90%) of its window.
  *
- * Both boundaries run *after* a request. Three situations reach a request with no boundary in between:
- * resuming a session above the line, a run the user aborted (an aborted run skips
- * `agent_before_settle`), and a cache that expired while a tool or a question held the run open. Those
- * compact before the request instead, while nothing is running, so the write that is coming anyway is
- * a small one.
+ * Both boundaries run after a request. Idle input hooks check before the next request as well.
+ * Opening/resuming a session never starts work. Esc cancels and pauses compaction across resume.
  *
  * On a switch to another model the soft line is lowered by `marginTokens` (50k): when the context is
  * already that close to the incoming model's line it is cheaper to compact now than to pay the cold
@@ -685,7 +682,6 @@ const log = (message: string) => {
 	} catch {}
 };
 
-const FAILURE_BACKOFF_MS = 60_000;
 /**
  * When to say an upfront compaction is taking longer than it should. 300s covers a `max` thinking
  * summary of a 100k prefix (~65s measured) with room to spare; a switch compaction of 231k tokens
@@ -693,15 +689,11 @@ const FAILURE_BACKOFF_MS = 60_000;
  */
 const COMPACT_UPFRONT_NOTICE_MS = 300_000;
 /**
- * When to stop waiting for it. Not a claim that it failed: returning early releases nothing, because
- * pi holds the first request on the compaction it started. This only bounds how long this handler
- * stays pending, so the summary is free to land afterwards — which is what the notice says.
+ * Maximum duration of an upfront attempt before cancellation; never leave a late summary running.
  */
 const COMPACT_UPFRONT_ABANDON_MS = 900_000;
 const fmt = (n: number) => (n >= 1000 ? `${Math.round(n / 100) / 10}k` : String(n));
 
-/** The footer key the compaction indicator owns; nothing else writes it. */
-const INDICATOR_KEY = "compaction";
 /** `⧗ compacting threshold · 240k · 12s` — the one line that says why a quiet session is not hung. */
 export function indicatorText(label: string, tokens: number | undefined, elapsedMs: number): string {
 	const seconds = Math.max(0, Math.round(elapsedMs / 1000));
@@ -735,11 +727,54 @@ export function upfrontText(outcome: UpfrontOutcome, tokens: number, line: numbe
 
 export default function compactionPercent(pi: ExtensionAPI): void {
 	let config = loadConfig();
+	const PAUSE_ENTRY = "compaction-percent:paused";
+	let paused = false;
+	let closed = false;
+	let cancelActive: (() => void) | undefined;
+	let summarySignal: AbortSignal | undefined;
+	const pause = (value: boolean): void => {
+		if (paused === value) return;
+		paused = value;
+		if (!closed) pi.appendEntry(PAUSE_ENTRY, { paused: value });
+	};
+	const beginAttempt = (ctx: ExtensionContext) => {
+		const controller = new AbortController();
+		const parent = ctx.signal;
+		let unsubscribe: (() => void) | undefined;
+		const cancel = () => {
+			if (controller.signal.aborted) return;
+			pause(true);
+			controller.abort(new Error("Compaction canceled"));
+		};
+		parent?.addEventListener("abort", cancel, { once: true });
+		if (parent?.aborted) cancel();
+		if (ctx.hasUI) unsubscribe = ctx.ui.onTerminalInput((data) => {
+			if (data === "\u001b" || data === "\u001b[27u") {
+				cancel();
+				ctx.abort();
+				return { consume: true };
+			}
+		});
+		cancelActive = cancel;
+		summarySignal = controller.signal;
+		return {
+			signal: controller.signal,
+			finish: () => {
+				parent?.removeEventListener("abort", cancel);
+				unsubscribe?.();
+				if (cancelActive === cancel) { cancelActive = undefined; summarySignal = undefined; }
+			},
+		};
+	};
+	// Observe late provider failures, but release the handler promptly on cancellation.
+	const abortable = <T>(work: Promise<T>, signal: AbortSignal): Promise<T> => new Promise((resolve, reject) => {
+		const abort = () => reject(signal.reason ?? new Error("Compaction canceled"));
+		if (signal.aborted) { work.catch(() => {}); abort(); return; }
+		signal.addEventListener("abort", abort, { once: true });
+		work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+	});
 	/**
-	 * A boundary compaction summarises before it returns, and a resumed session compacts
-	 * before its first request: both leave the UI looking idle for as long as the summary
-	 * takes, which reads as a hang. The footer is the one place that is visible in every
-	 * one of those states, so the indicator lives there and ticks once a second.
+	 * Boundary drafts use the normal working area. Upfront/native compaction owns its native UI.
 	 */
 	let indicatorTimer: ReturnType<typeof setInterval> | undefined;
 	let indicatorLabel = "";
@@ -747,9 +782,10 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 	let indicatorTokens: number | undefined;
 	const paintIndicator = (ctx: ExtensionContext): void => {
 		try {
-			ctx.ui.setStatus(INDICATOR_KEY, indicatorText(indicatorLabel, indicatorTokens, Date.now() - indicatorSince));
+			ctx.ui.setWorkingMessage(`${indicatorText(indicatorLabel, indicatorTokens, Date.now() - indicatorSince)} (esc to cancel)`);
+			ctx.ui.setWorkingVisible(true);
 		} catch {
-			// A footer line is decoration: never let it break a compaction.
+			// Display updates must never break compaction.
 		}
 	};
 	const startIndicator = (ctx: ExtensionContext, label: string, tokens: number | undefined): void => {
@@ -765,9 +801,10 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 		if (indicatorTimer !== undefined) {
 			clearInterval(indicatorTimer);
 			indicatorTimer = undefined;
+			try { ctx.ui.setWorkingVisible(false); } catch {}
 		}
 		try {
-			ctx.ui.setStatus(INDICATOR_KEY, undefined);
+			ctx.ui.setWorkingMessage();
 		} catch {
 			// Same: decoration.
 		}
@@ -906,27 +943,31 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 	): Promise<{ key: string; text: string; usage: Awaited<ReturnType<typeof generateSummaryWithUsage>>["usage"] } | undefined> => {
 		const candidates = summaryModels(ctx);
 		if (candidates.length === 0) return undefined;
+		const signal = summarySignal!;
 		const failures: string[] = [];
 		for (const { key, model } of candidates) {
 			try {
-				const result = await generateSummaryWithUsage(
+				signal.throwIfAborted();
+				const result = await abortable(generateSummaryWithUsage(
 					messages,
 					model,
 					undefined,
 					undefined,
 					undefined,
-					ctx.signal,
+					signal,
 					undefined,
 					previousSummary,
 					config.compactionThinking,
 					ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry) as never,
-				);
+				), signal);
+				signal.throwIfAborted();
 				if (!result.text.trim()) throw new Error("empty summary");
 				if (failures.length > 0) log(`  summariser ${key} worked after: ${failures.join("; ")}`);
 				return { key, text: result.text, usage: result.usage };
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				failures.push(`${key}: ${message}`);
+				if (signal.aborted) throw error;
 				log(`  summariser ${key} failed: ${message}`);
 			}
 		}
@@ -991,7 +1032,7 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 			}
 			judge = undefined;
 		}
-		if (inFlight) return undefined;
+		if (closed || paused || inFlight || ctx.signal?.aborted) return undefined;
 		const cache = cacheState(ctx, r.next?.model);
 		const decision = decide({
 			config,
@@ -1015,9 +1056,11 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 			return undefined;
 		}
 		inFlight = true;
+		const attempt = beginAttempt(ctx);
 		startIndicator(ctx, decision.bust === undefined ? decision.tier : `${decision.tier}:${decision.bust}`, decision.tokens);
 		try {
 			const draft = await draftFor(ctx, decision, r.switching, r.next?.model);
+			attempt.signal.throwIfAborted();
 			if (!draft) {
 				log("  no draft written");
 				return undefined;
@@ -1029,29 +1072,22 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 			return { entries: [...(event.entries as never[]), draft] };
 		} catch (error) {
 			log(`  summary failed: ${error instanceof Error ? error.message : String(error)}`);
-			backoffUntil = Date.now() + FAILURE_BACKOFF_MS;
+			if (closed) return undefined;
+			pause(true);
 			if (!warnedFailure) {
 				warnedFailure = true;
-				ctx.ui.notify(`compaction-percent: summary failed (${error instanceof Error ? error.message : String(error)}); retrying in 60s`, "error");
+				ctx.ui.notify(`compaction-percent: summary failed (${error instanceof Error ? error.message : String(error)}); automatic compaction paused. Use /compact-pct on to retry`, "error");
 			}
 			return undefined;
 		} finally {
+			attempt.finish();
 			inFlight = false;
 			stopIndicator(ctx);
 		}
 	};
 
 	/**
-	 * Compact before the first request when no boundary can run first: a resumed session (the run that
-	 * should have ended never did) and a run the user aborted (an aborted run skips
-	 * `agent_before_settle`). Both otherwise reach the next request over the line and pay a cold start
-	 * on the whole old context, which is exactly what the soft line exists to avoid.
-	 *
-	 * `ctx.compact()` is safe at these two points because nothing is in flight: it aborts nothing, and
-	 * its `session_before_compact` path summarises with the same list as the boundary drafts.
-	 *
-	 * A user model switch is the third caller: `before_agent_start` runs before the request is built,
-	 * so that first request waits on the compaction and goes out already compacted.
+	 * Pre-request compaction runs only in idle input hooks, never from an active-run hook.
 	 */
 	/**
 	 * Read the session's own record once: the prompt the model was last sent, and the
@@ -1073,7 +1109,7 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 	};
 
 	const compactUpFront = async (why: string, ctx: ExtensionContext): Promise<void> => {
-		if (!config.enabled || inFlight) return;
+		if (closed || paused || !config.enabled || inFlight || ctx.signal?.aborted) return;
 		seedFromRecord(ctx);
 		const r = resolve(ctx);
 		const cache = cacheState(ctx, r.next?.model);
@@ -1101,33 +1137,45 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 			return;
 		}
 		inFlight = true;
+		const attempt = beginAttempt(ctx);
+		let notice: ReturnType<typeof setTimeout> | undefined;
+		let deadline: ReturnType<typeof setTimeout> | undefined;
 		const started = Date.now();
-		startIndicator(ctx, why, decision.tokens);
+		// ctx.compact owns the native compaction indicator and Escape handler.
 		try {
 			// The wait does not end at the notice: the message is already held by pi's compaction lock,
 			// so the only honest thing the deadline can do is say it is slow and keep waiting.
-			const outcome = await new Promise<UpfrontOutcome>((done) => {
+			const outcome = await abortable(new Promise<UpfrontOutcome>((done) => {
 				ctx.compact({ onComplete: () => done("compacted"), onError: () => done("failed") });
-				setTimeout(() => {
-					ctx.ui.notify(upfrontText("running", decision.tokens, decision.line, decision.window, Date.now() - started), "info");
-				}, COMPACT_UPFRONT_NOTICE_MS).unref?.();
-				setTimeout(() => done("abandoned"), COMPACT_UPFRONT_ABANDON_MS).unref?.();
-			});
+				notice = setTimeout(() => {
+					if (!closed && !attempt.signal.aborted) ctx.ui.notify(upfrontText("running", decision.tokens, decision.line, decision.window, Date.now() - started), "info");
+				}, COMPACT_UPFRONT_NOTICE_MS);
+				notice.unref?.();
+				deadline = setTimeout(() => { cancelActive?.(); ctx.abort(); }, COMPACT_UPFRONT_ABANDON_MS);
+				deadline.unref?.();
+			}), attempt.signal);
 			if (outcome === "compacted") {
 				judge = decision.tokens;
 				skipBelow = undefined;
 				warnedFailure = false;
 			} else {
-				// A compaction that failed or is still running must not be started again by the next
-				// boundary while it may yet land: the boundary path backs off the same way.
-				backoffUntil = Date.now() + FAILURE_BACKOFF_MS;
+				// A failed attempt must not be restarted by the next boundary.
+				pause(true);
 			}
 			log(`  upfront ${outcome} after ${((Date.now() - started) / 1000).toFixed(1)}s`);
 			ctx.ui.notify(
 				upfrontText(outcome, decision.tokens, decision.line, decision.window, Date.now() - started),
 				outcome === "compacted" ? "info" : "warning",
 			);
+		} catch {
+			if (!closed) {
+				pause(true);
+				ctx.ui.notify("compaction-percent: canceled or failed; automatic compaction paused. Use /compact-pct on to retry", "warning");
+			}
 		} finally {
+			clearTimeout(notice);
+			clearTimeout(deadline);
+			attempt.finish();
 			inFlight = false;
 			stopIndicator(ctx);
 		}
@@ -1150,9 +1198,17 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 
 	// The next run is about to build its request: if the user switched since the last one,
 	// compact first. Idle switches that are never followed by a message cost nothing.
-	pi.on("before_agent_start", async (_event, ctx) => {
-		if (pendingSwitch === undefined || inFlight) return;
-		await compactUpFront("switch", ctx);
+	pi.on("turn_start", (_event, ctx) => { ctx.ui.setWorkingVisible(true); });
+	pi.on("before_agent_start", (_event, ctx) => { ctx.ui.setWorkingVisible(true); });
+	// Native compact() waits for an active run to settle. Calling it from before_agent_start
+	// deadlocks against that very handler. Input hooks run before the run is reserved.
+	pi.on("input", async (event, ctx) => {
+		if (!ctx.isIdle() || closed || paused) return;
+		await compactUpFront(pendingSwitch === undefined ? "request" : "switch", ctx);
+		if (paused || closed) {
+			if (!closed && ctx.hasUI) ctx.ui.setEditorText(event.text);
+			return { action: "handled" as const };
+		}
 	});
 
 	// The model is about to be sent this prompt: remember it, so a later session start
@@ -1191,6 +1247,13 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 
 	pi.on("session_start", async (_event, ctx) => {
 		config = loadConfig();
+		closed = false;
+		seeded = false;
+		pendingSwitch = undefined;
+		paused = false;
+		for (const entry of ctx.sessionManager.getEntries()) {
+			if (entry.type === "custom" && entry.customType === PAUSE_ENTRY) paused = (entry.data as { paused?: boolean })?.paused === true;
+		}
 		// Baseline for the drift check: the prompt the model was last sent in this session.
 		try {
 			baseline = lastSentPromptRecord(ctx.sessionManager.getEntries() as never);
@@ -1203,16 +1266,18 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 		keepRecentCache = undefined;
 		warnedNoNext = warnedNoModel = warnedFailure = false;
 		skipBelow = backoffUntil = undefined;
-		// Resuming is the one start with no boundary before the first request: compact now, at the
-		// small context, instead of after a cold start on the old one.
-		await compactUpFront("resume", ctx);
+		// Resume must leave the editor usable; decide only when a new request arrives.
 	});
-	// An aborted run skips `agent_before_settle`, so it too reaches the next message over the line.
-	// Nothing is running by the time `agent_settled` fires, so this cannot abort the user's work.
-	pi.on("agent_settled", async (event, ctx) => {
-		if (!event.aborted) return;
-		await compactUpFront("aborted-run", ctx);
+	// Esc is a stop request, never a reason to start more compaction work.
+	pi.on("agent_settled", (event) => {
+		if (event.aborted && inFlight) cancelActive?.();
 	});
+	pi.on("session_shutdown", (_event, ctx) => {
+		cancelActive?.();
+		closed = true;
+		stopIndicator(ctx);
+	});
+	pi.on("session_compact_failed", () => { pause(true); });
 	pi.on("session_compact", () => {
 		skipBelow = undefined;
 		judge = undefined;
@@ -1221,31 +1286,41 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 	// Pi-initiated compactions (/compact, threshold, overflow) get the same summariser.
 	pi.on("session_before_compact", async (event, ctx) => {
 		if (!config.enabled || config.dryRun) return undefined;
+		const ownAttempt = summarySignal === undefined ? beginAttempt(ctx) : undefined;
+		const signal = AbortSignal.any([event.signal, summarySignal!]);
 		const failures: string[] = [];
-		for (const { key, model } of summaryModels(ctx)) {
-			try {
-				const result = await compact(
-					event.preparation,
-					model,
-					undefined,
-					undefined,
-					event.customInstructions,
-					event.signal,
-					config.compactionThinking,
-					ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry) as never,
-				);
-				if (failures.length > 0) log(`  pi-initiated summary by ${key} after: ${failures.join("; ")}`);
-				return { compaction: result };
-			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				failures.push(`${key}: ${message}`);
-				log(`  pi-initiated summariser ${key} failed: ${message}`);
+		try {
+			for (const { key, model } of summaryModels(ctx)) {
+				try {
+					signal.throwIfAborted();
+					const result = await abortable(compact(
+						event.preparation,
+						model,
+						undefined,
+						undefined,
+						event.customInstructions,
+						signal,
+						config.compactionThinking,
+						ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry) as never,
+					), signal);
+					signal.throwIfAborted();
+					if (failures.length > 0) log(`  pi-initiated summary by ${key} after: ${failures.join("; ")}`);
+					return { compaction: result };
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					failures.push(`${key}: ${message}`);
+					if (signal.aborted) { pause(true); return { cancel: true }; }
+					log(`  pi-initiated summariser ${key} failed: ${message}`);
+				}
 			}
+			if (failures.length > 0) {
+				ctx.ui.notify(`compaction-percent: no summariser answered (${failures.join("; ")}); pi summarises instead`, "warning");
+			}
+			if (signal.aborted) { pause(true); return { cancel: true }; }
+			return undefined;
+		} finally {
+			ownAttempt?.finish();
 		}
-		if (failures.length > 0) {
-			ctx.ui.notify(`compaction-percent: no summariser answered (${failures.join("; ")}); pi summarises instead`, "warning");
-		}
-		return undefined;
 	});
 
 	// ---- commands ----------------------------------------------------------------------------
@@ -1253,7 +1328,7 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 		const r = resolve(ctx);
 		const l = r.window === undefined ? undefined : lines(config, r.window, r.switching);
 		return [
-			`compaction-percent ${config.enabled ? "on" : "off"} · soft ${fmt(config.softTokens)} · hard ${fmt(config.hardTokens)} (≤${Math.round(config.hardWindowFraction * 100)}% of window) · margin ${fmt(config.marginTokens)}${config.dryRun ? " · dry-run" : ""}`,
+			`compaction-percent ${config.enabled ? "on" : "off"}${paused ? " (paused)" : ""} · soft ${fmt(config.softTokens)} · hard ${fmt(config.hardTokens)} (≤${Math.round(config.hardWindowFraction * 100)}% of window) · margin ${fmt(config.marginTokens)}${config.dryRun ? " · dry-run" : ""}`,
 			`next model ${r.next ? `${r.next.model} (${r.next.source})` : ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "—"}${r.switching ? " · SWITCHING" : ""} · window ${r.window === undefined ? "—" : r.window.toLocaleString()}`,
 			`context ${r.tokens === undefined ? "—" : r.tokens.toLocaleString()}${l ? ` · soft line ${l.soft.toLocaleString()} · hard line ${l.hard.toLocaleString()}` : ""}`,
 			`summaries by ${config.compactionModels.join(" -> ") || "(pi native)"} · thinking ${config.compactionThinking} · ${CONFIG_PATH}`,
@@ -1269,7 +1344,11 @@ export default function compactionPercent(pi: ExtensionAPI): void {
 			ctx.ui.notify(message, "info");
 		};
 		if (verb === "" || verb === "status") return ctx.ui.notify(statusText(ctx), "info");
-		if (verb === "on" || verb === "off") return save({ ...config, enabled: verb === "on" }, `compaction-percent ${verb}`);
+		if (verb === "on" || verb === "off") {
+			if (verb === "off") cancelActive?.();
+			pause(verb === "off");
+			return save({ ...config, enabled: verb === "on" }, `compaction-percent ${verb}`);
+		}
 		if (verb === "dry-run") return save({ ...config, dryRun: !config.dryRun }, `dry-run ${!config.dryRun ? "on" : "off"}`);
 		if (verb === "thinking") {
 			if (!THINKING_LEVELS.includes(value)) return ctx.ui.notify(`compaction-percent: thinking must be one of ${THINKING_LEVELS.join(", ")}`, "warning");

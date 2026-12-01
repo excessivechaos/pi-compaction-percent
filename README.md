@@ -9,15 +9,16 @@ works at the boundaries instead.
 
 ## Indicator
 
-While a compaction runs, the footer carries one line so an idle session does not read as a hang:
+Pre-request compaction uses Pi's native compaction display. Boundary summaries use the normal
+working indicator, not a footer status, with tier, token count, elapsed time, and `esc to cancel`.
 
-```
-⧗ compacting soft · 240k · 12s
-```
+**Esc cancels** the attempt, including when a provider ignores its abort signal. Cancellation does
+not try the next summarizer or fall back to the native model. Ordinary provider failures still do.
 
-The label is the tier or the up-front reason (`soft`, `hard`, `bust:expired`, `resume`, `switch`,
-`aborted-run`), the middle number is the context being summarised, and the last is elapsed time,
-ticking once a second. It clears when the summary ends, and a `dryRun` never paints it.
+Cancellation pauses automatic compaction for this session, including across resume; use
+`/compact-pct on` to re-enable it or `/compact` to retry manually. Opening a session never starts
+compaction, and aborting a run never starts another compaction. All timers and input listeners are
+removed on completion, cancellation, and session shutdown.
 
 ## The two lines
 
@@ -75,11 +76,9 @@ The two share one line because they share one property: the write is already una
 with the context, not with the window. `bustTokens` is therefore independent of `softTokens` — it
 sits below it and does not move with it.
 
-The settle and turn boundaries otherwise fire *after* a request, so two other cases reach the next turn
-with no compaction at all: resuming a session that is already over the line, and a run the user aborted
-(an aborted run skips `agent_before_settle`). Both compact **before the first request**, at `session_start`
-and at `agent_settled`, while nothing is running. Without that, a 607k-token resume is billed as a cold
-write first (measured: $4.86 at 1-hour retention) and compacted twenty seconds later.
+The settle and turn boundaries fire after a request. An idle `input` hook checks before the next
+request as well, so a resumed session over the line can compact before paying for a cold write.
+Opening/resuming alone does not compact. An aborted run pauses automatic compaction instead.
 
 On a **switch** (the router is about to use a different model than the one that just answered) the
 soft line drops by `marginTokens` (50k): if the context is already that close to the incoming model's
@@ -105,19 +104,17 @@ pi appends it without an abort and rebuilds the context before the next request,
 model actually sees), never between a tool call and its result, keeping about `keepRecentTokens` of the
 newest messages and carrying a previous summary forward.
 
-The exception is the upfront path: `session_start`, an aborted run's `agent_settled` and a user
-model switch's `before_agent_start` have no run to abort, so those three use `ctx.compact()` directly
-and summarise through the same `session_before_compact` handler. The first message waits for the
-result, so the request it triggers is already on the compacted context. Waiting is the only honest
-option: pi holds that request on the compaction it started, so returning early frees nothing — past
-300 s the extension says it is still compacting and keeps waiting, and only at 900 s does it stop
-waiting (the summary may still land). Neither case is reported as a failure.
+The exception is the upfront path: idle `input` uses `ctx.compact()` and the same
+`session_before_compact` handler. Never call it from `before_agent_start`: native compaction waits
+for the active run to settle, which would wait on that handler. The input waits for completion;
+Esc cancels and restores the submitted text to the editor. A notice appears after 300 s, and the
+attempt is canceled after 900 s. Notice/deadline timers are always cleared when the attempt ends.
 
 Summaries are written by `compactionModels`, an ordered list tried until one answers — a quota-blocked
 provider or a bad key just moves to the next entry. `"current"` means the model this session is already
 using, and an empty list means pi native. `/compact` and overflow recovery use the same list through
 `session_before_compact`; if every entry fails there, pi summarises as it always did. On the boundary
-path a failed compaction writes nothing and backs off 60 s — pi's overflow recovery still guards the
+path a failed compaction writes nothing and pauses automatic compaction — pi's overflow recovery still guards the
 window.
 
 `compactionThinking` sets the summariser's own thinking level. Measured on a 94.5k prefix with
@@ -200,7 +197,7 @@ boundary decision.
 
 ## Guards
 
-- one compaction at a time; a failed summary backs off 60 s and says so once;
+- one compaction at a time; cancellation or a failed summary pauses automatic compaction and says so once;
 - a compaction that did not shrink the context (still above 80%) holds the next one until it has grown
   by 10% of the window;
 - "nothing to compact" holds until usage grows 20%;
