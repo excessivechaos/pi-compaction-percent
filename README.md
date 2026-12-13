@@ -15,8 +15,9 @@ working indicator, not a footer status, with tier, token count, elapsed time, an
 **Esc cancels** the attempt, including when a provider ignores its abort signal. Cancellation does
 not try the next summarizer or fall back to the native model. Ordinary provider failures still do.
 
-Cancellation pauses automatic compaction for this session, including across resume; use
-`/compact-pct on` to re-enable it or `/compact` to retry manually. Opening a session never starts
+Cancellation stops only the attempt in hand: it never pauses automatic compaction, and nothing about
+it is saved in the session. The next boundary that qualifies (a settle above soft, the hard line in a
+tool loop, or another bust) compacts again. Opening a session never starts
 compaction, and aborting a run never starts another compaction. All timers and input listeners are
 removed on completion, cancellation, and session shutdown.
 
@@ -78,7 +79,7 @@ sits below it and does not move with it.
 
 The settle and turn boundaries fire after a request. An idle `input` hook checks before the next
 request as well, so a resumed session over the line can compact before paying for a cold write.
-Opening/resuming alone does not compact. An aborted run pauses automatic compaction instead.
+Opening/resuming alone does not compact. An aborted run does not start a compaction.
 
 On a **switch** (the router is about to use a different model than the one that just answered) the
 soft line drops by `marginTokens` (50k): if the context is already that close to the incoming model's
@@ -107,14 +108,14 @@ newest messages and carrying a previous summary forward.
 The exception is the upfront path: idle `input` uses `ctx.compact()` and the same
 `session_before_compact` handler. Never call it from `before_agent_start`: native compaction waits
 for the active run to settle, which would wait on that handler. The input waits for completion;
-Esc cancels and restores the submitted text to the editor. A notice appears after 300 s, and the
+Esc cancels the compaction and sends the message uncompacted. A notice appears after 300 s, and the
 attempt is canceled after 900 s. Notice/deadline timers are always cleared when the attempt ends.
 
 Summaries are written by `compactionModels`, an ordered list tried until one answers — a quota-blocked
 provider or a bad key just moves to the next entry. `"current"` means the model this session is already
 using, and an empty list means pi native. `/compact` and overflow recovery use the same list through
 `session_before_compact`; if every entry fails there, pi summarises as it always did. On the boundary
-path a failed compaction writes nothing and pauses automatic compaction — pi's overflow recovery still guards the
+path a failed compaction writes nothing and backs off for 60 s (in memory only) — pi's overflow recovery still guards the
 window.
 
 `compactionThinking` sets the summariser's default thinking level; `compactionThinkingByModel` can
@@ -204,7 +205,7 @@ boundary decision.
 
 ## Guards
 
-- one compaction at a time; cancellation or a failed summary pauses automatic compaction and says so once;
+- one compaction at a time; cancellation never pauses; a failed summary backs off 60 s in memory and says so once;
 - a compaction that did not shrink the context (still above 80%) holds the next one until it has grown
   by 10% of the window;
 - "nothing to compact" holds until usage grows 20%;

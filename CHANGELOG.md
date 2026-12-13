@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.9.1
+
+- **Esc no longer pauses automatic compaction.** Canceling a compaction stopped it and also wrote a
+  `compaction-percent:paused` entry into the session. That entry was re-read on resume, so the pause
+  outlived restarts and compaction stayed silently off. Seen on session `01a26bc3`: an idle bust
+  compaction at 161k was canceled at 21:33, and the context then grew past soft and hard to 413k
+  across a quota stop and a restart. Now Esc only stops the attempt in hand, and the next qualifying
+  boundary compacts again. Old pause entries are ignored, so affected sessions recover on their own.
+- **Esc on an upfront compaction sends the message.** Before, it was swallowed and put back in the
+  editor.
+- **A failed summary backs off 60 s instead of pausing.** The backoff is kept in memory only, and
+  `/compact-pct` status shows it while it lasts.
+
 ## 2.9.0
 
 - **Summariser thinking can be set per model.** `compactionThinkingByModel` overrides the default

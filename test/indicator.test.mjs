@@ -49,13 +49,25 @@ try {
   await work;
   assert.equal(f.aborted(),1);
   assert.equal(f.listener(),undefined);
+  assert.equal(await work,undefined,"Esc lets the message through instead of swallowing it");
+  assert.ok(!f.entries.some(e=>e.customType==="compaction-percent:paused"),"Esc writes no pause");
   await f.handlers.agent_settled({aborted:true},f.ctx);
-  await f.handlers.input({text:"hello"},f.ctx);
-  assert.equal(f.compacted(),1,"Esc must not retrigger compaction");
-  const resumed=fixture(f.entries);
-  await resumed.handlers.session_start({reason:"resume"},resumed.ctx);
-  await resumed.handlers.input({text:"hello"},resumed.ctx);
-  assert.equal(resumed.compacted(),0,"pause survives resume");
+  const again=f.handlers.input({text:"hello"},f.ctx);
+  assert.equal(f.compacted(),2,"after Esc the next qualifying boundary compacts again");
+  f.callback().onComplete(); await again;
+  // A pause recorded by an older version does not block compaction after a restart.
+  const legacy=fixture([{type:"custom",customType:"compaction-percent:paused",data:{paused:true}}]);
+  await legacy.handlers.session_start({reason:"resume"},legacy.ctx);
+  const legacyWork=legacy.handlers.input({text:"hello"},legacy.ctx);
+  assert.equal(legacy.compacted(),1,"a legacy pause entry is ignored");
+  legacy.callback().onComplete(); await legacyWork;
+  // A real failure backs off briefly in memory; it is not persisted.
+  const failing=fixture();
+  const failWork=failing.handlers.input({text:"hello"},failing.ctx);
+  failing.callback().onError(); await failWork;
+  await failing.handlers.input({text:"hello"},failing.ctx);
+  assert.equal(failing.compacted(),1,"a failure backs off before the next attempt");
+  assert.ok(!failing.entries.some(e=>e.customType==="compaction-percent:paused"),"a failure writes no pause");
 
   // Shutdown releases a pending wait and removes timers before ctx becomes stale.
   const shut=fixture();
