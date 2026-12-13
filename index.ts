@@ -13,7 +13,7 @@
  * on a 1M one. A model that cannot hold the hard line caps at `hardWindowFraction` (90%) of its window.
  *
  * Both boundaries run after a request. Idle input hooks check before the next request as well.
- * Opening/resuming a session never starts work. Esc cancels and pauses compaction across resume.
+ * Opening/resuming a session never starts work. Esc cancels the attempt only; it never pauses compaction.
  *
  * On a switch to another model the soft line is lowered by `marginTokens` (50k): when the context is
  * already that close to the incoming model's line it is cheaper to compact now than to pay the cold
